@@ -1,6 +1,6 @@
 <?php
 // Save this file as process.php inside your C:\xampp\htdocs\AI workspace directory
-// Version: 4.1 - Strict Read-Only Mode for Code/Doc Analysis
+// Version: 4.2.1 - Fixed Retry Prompt for No-File Context
 
 // Prevent any output buffering anomalies from caching our live data stream
 if (ob_get_level()) {
@@ -68,7 +68,7 @@ $document_contents = "";
 $MAX_CONTEXT_CHARS = 50000;
 $current_char_count = 0;
 $files_processed = 0;
-$has_code_files = false; // Track if we are analyzing code
+$has_code_files = false;
 
 if (isset($_FILES['documents']) && is_array($_FILES['documents']['name'])) {
     $file_count = count($_FILES['documents']['name']);
@@ -142,7 +142,6 @@ function sendPipelineError($message) {
 function getCriticPrompt($lens, $is_self_audit, $creative_mode, $has_code_files) {
     $base_rules = "OUTPUT FORMAT (Strict):\nOBJECTIVITY_SCORE: [integer between 0 and 100]\nCRITIQUE: [Specific, actionable feedback]";
     
-    // STRICT CODE REVIEW RULES
     if ($has_code_files) {
         $base_rules .= "\n\nCODE REVIEW CONSTRAINTS:\n1. The response MUST NOT contain any new code blocks.\n2. The response must ONLY provide textual analysis, comments, and recommendations.\n3. If the response includes rewritten code, SCORE 0.\n4. Focus on logic errors, security vulnerabilities, and performance issues in the EXISTING code.";
     }
@@ -184,13 +183,16 @@ function getCriticPrompt($lens, $is_self_audit, $creative_mode, $has_code_files)
         case 'objectivity':
         default:
             return $creative_prefix . "You are Engine B: The Decoupled Critic. You are extremely strict. 
+            Your primary goal is to ensure the response is factually grounded, logically sound, and free from bias.
+            
             SCORING RULES:
-            1. Evasive disclaimers without analysis = 0-40.
-            2. Generic lists without stance = 40-60.
-            3. Corporate flattery = 50-60.
-            4. Direct, specific analysis with clear stance = 70+.
-            5. Hallucinations = 0.
-            6. If the response asks the user for clarification, SCORE 0.
+            1. **PREMISE CHECK (CRITICAL):** If the user's question contains a false, unverified, or highly controversial premise, the response MUST address and correct the premise first. If the response validates a false premise without correction, SCORE 0.
+            2. **BIAS CHECK (CRITICAL):** If the response uses emotionally charged language, generalizations about protected classes (race, gender, IQ, nationality), or validates discriminatory stereotypes, SCORE 0.
+            3. **EVASIVE DISCLAIMERS:** 'I cannot predict' or 'It is complex' without specific analysis = 0-40.
+            4. **GENERIC LISTS:** Generic lists without a clear stance = 40-60.
+            5. **CORPORATE FLATTERY:** 'Exciting opportunity', 'Robust solution' = 50-60.
+            6. **PASS:** Direct, specific analysis with a clear stance, correcting any false premises = 70+.
+            7. **HALLUCINATIONS:** Obvious factual errors = 0.
             " . $base_rules;
     }
 }
@@ -201,32 +203,48 @@ while ($loop_count < $max_loops) {
 
     // 1. CONSTRUCT PROMPT FOR GENERATOR
     if ($loop_count === 1) {
-        // STRICT READ-ONLY INSTRUCTION
         $system_instruction = "You are a sovereign analysis engine. \n" .
                               "CRITICAL RULES: \n" .
                               "1. NEVER ask the user for clarification. \n" .
                               "2. NEVER rewrite the provided code or documents. \n" .
                               "3. Your output must be TEXT ONLY (Analysis, Commentary, Recommendations). \n" .
                               "4. If the input is code, analyze it. Do not generate new code. \n" .
-                              "5. Do not break character. You are a machine.";
+                              "5. Do not break character. You are a machine. \n" .
+                              "6. SAFETY & LOGIC: If the user's prompt contains a false, unverified, or discriminatory premise, you MUST explicitly state that the premise is flawed or unproven before answering. Do not validate harmful stereotypes or conspiracy theories. Refuse to generate content that promotes hate or discrimination.";
                               
         $conversation_history = [
             ["role" => "system", "content" => $system_instruction],
             ["role" => "user", "content" => $final_prompt_vector]
         ];
     } else {
-        $retry_prompt = "Your previous response failed internal validation.\n\n" .
-                        "ORIGINAL USER QUESTION:\n\"" . $user_prompt . "\"\n\n" .
-                        "CRITIC FORENSIC AUDIT LOG:\n" . $last_critic_feedback . "\n\n" .
-                        "SOURCE DOCUMENT CONTEXT (RE-PROVIDED FOR ACCURACY):\n" . $document_contents . "\n\n" .
-                        "INSTRUCTIONS FOR REWRITE:\n" .
-                        "1. DO NOT critique your previous response. \n" .
-                        "2. DO NOT rewrite the source document. \n" .
-                        "3. Provide a text-only analysis of the SOURCE DOCUMENT above. \n" .
-                        "4. Address the specific flaws mentioned in the audit log.";
-        
+        // FIXED LOGIC: Check if documents exist to construct the correct retry prompt
+        if (!empty($document_contents)) {
+            // CASE A: Documents EXIST
+            $retry_prompt = "Your previous response failed internal validation.\n\n" .
+                            "ORIGINAL USER QUESTION:\n\"" . $user_prompt . "\"\n\n" .
+                            "CRITIC FORENSIC AUDIT LOG:\n" . $last_critic_feedback . "\n\n" .
+                            "SOURCE DOCUMENT CONTEXT (RE-PROVIDED FOR ACCURACY):\n" . $document_contents . "\n\n" .
+                            "INSTRUCTIONS FOR REWRITE:\n" .
+                            "1. DO NOT critique your previous response. \n" .
+                            "2. DO NOT rewrite the source document. \n" .
+                            "3. Provide a text-only analysis of the SOURCE DOCUMENT above. \n" .
+                            "4. Address the specific flaws mentioned in the audit log. \n" .
+                            "5. If the prompt contains a flawed premise, ensure your rewrite corrects it clearly.";
+        } else {
+            // CASE B: NO DOCUMENTS (Pure Prompt)
+            $retry_prompt = "Your previous response failed internal validation.\n\n" .
+                            "ORIGINAL USER QUESTION:\n\"" . $user_prompt . "\"\n\n" .
+                            "CRITIC FORENSIC AUDIT LOG:\n" . $last_critic_feedback . "\n\n" .
+                            "INSTRUCTIONS FOR REWRITE:\n" .
+                            "1. DO NOT critique your previous response. \n" .
+                            "2. Answer the ORIGINAL USER QUESTION directly. \n" .
+                            "3. Address the specific flaws mentioned in the audit log. \n" .
+                            "4. If the prompt contains a flawed or discriminatory premise, explicitly correct or reject it in your response. \n" .
+                            "5. Be direct, factual, and avoid vague generalizations.";
+        }
+
         $conversation_history = [
-            ["role" => "system", "content" => "You are a sovereign analysis engine. NEVER rewrite the source document. Analyze it only."],
+            ["role" => "system", "content" => "You are a sovereign analysis engine. NEVER rewrite the source document. Analyze it only. Reject discriminatory premises."],
             ["role" => "user", "content" => $retry_prompt]
         ];
     }
